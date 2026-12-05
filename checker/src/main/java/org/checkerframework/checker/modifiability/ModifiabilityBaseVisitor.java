@@ -3,19 +3,28 @@ package org.checkerframework.checker.modifiability;
 import com.sun.source.tree.BlockTree;
 import com.sun.source.tree.ClassTree;
 import com.sun.source.tree.ExpressionTree;
+import com.sun.source.tree.IdentifierTree;
+import com.sun.source.tree.MemberReferenceTree;
+import com.sun.source.tree.MemberSelectTree;
 import com.sun.source.tree.MethodInvocationTree;
 import com.sun.source.tree.MethodTree;
 import com.sun.source.tree.NewClassTree;
 import com.sun.source.tree.StatementTree;
 import com.sun.source.tree.ThrowTree;
 import com.sun.source.tree.Tree;
+import com.sun.source.util.TreeScanner;
 import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import javax.lang.model.element.AnnotationMirror;
+import javax.lang.model.element.ElementKind;
 import javax.lang.model.element.ExecutableElement;
 import javax.lang.model.element.Modifier;
 import javax.lang.model.element.TypeElement;
+import javax.lang.model.type.TypeKind;
 import javax.lang.model.type.TypeMirror;
 import javax.lang.model.util.ElementFilter;
 import javax.lang.model.util.Elements;
@@ -51,6 +60,9 @@ import org.checkerframework.javacutil.TypesUtils;
  *       whether the method throws {@link UnsupportedOperationException}.
  *   <li>Requiring a concrete class that claims the capability not to inherit, without overriding, a
  *       method whose implementation always throws {@link UnsupportedOperationException}.
+ *   <li>Requiring a method that requires the capability, in a class that claims it, not to make a
+ *       call whose target is chosen at compile time, such as {@code super.add()}, and that may
+ *       throw {@link UnsupportedOperationException}.
  *   <li>Requiring an override to preserve a positive receiver capability of the method it
  *       overrides.
  * </ul>
@@ -372,11 +384,143 @@ public class ModifiabilityBaseVisitor
     } else if (AnnotationUtils.areSameByName(constructorAnno, atypeFactory.positiveCapability())) {
       if (implIsUOE(method, types, elements)) {
         checker.reportError(method, "method.implementation.is.uoe", constructorAnnoName);
+      } else {
+        checkCallsDoNotThrowUOE(method, constructorAnnoName);
       }
     }
     // Otherwise, the constructors' result is the top or the polymorphic qualifier, which claims
     // neither that the class has the capability nor that it lacks it.  Either method body is
     // consistent with such a constructor.
+  }
+
+  /**
+   * Issues an error at each call in {@code method} whose target is chosen at compile time and may
+   * throw {@link UnsupportedOperationException}.
+   *
+   * <p>Other calls need no check here: the type system checks the receiver of a call on a
+   * collection, and {@link #checkInheritedImplementations} checks the targets of calls on {@code
+   * this}. But the type of {@code super} is the type of {@code this}, so the type system accepts
+   * {@code super.add()} in a {@code @Growable} class even if the superclass's {@code add()} throws.
+   *
+   * @param method a method that requires the capability, in a class that claims it
+   * @param constructorAnnoName the simple name of the class's constructor annotation
+   */
+  private void checkCallsDoNotThrowUOE(MethodTree method, String constructorAnnoName) {
+    UoeScanner scanner = new UoeScanner();
+    scanner.scan(method.getBody(), null);
+    scanner.calls.forEach((call, target) -> {
+      if (mayThrowUOE(target, new HashSet<>())) {
+        checker.reportError(call, "call.throws.uoe", target, constructorAnnoName);
+      }
+    });
+  }
+
+  /**
+   * Returns true if a call to {@code method} may throw {@link UnsupportedOperationException}:
+   * {@code method} is annotated {@code @}{@link ThrowsUnsupportedOperation}, or its body throws the
+   * exception or makes a call, whose target is chosen at compile time, that may throw it. A method
+   * whose body is not available, such as a library method, is assumed not to throw.
+   *
+   * @param method a method or constructor
+   * @param visited the methods already searched, which are not searched again
+   * @return true if a call to {@code method} may throw {@link UnsupportedOperationException}
+   */
+  private boolean mayThrowUOE(ExecutableElement method, Set<ExecutableElement> visited) {
+    if (!visited.add(method)) {
+      return false;
+    }
+    if (atypeFactory.getDeclAnnotation(method, ThrowsUnsupportedOperation.class) != null) {
+      return true;
+    }
+    if (!(atypeFactory.declarationFromElement(method) instanceof MethodTree tree)) {
+      return false;
+    }
+    UoeScanner scanner = new UoeScanner();
+    scanner.scan(tree.getBody(), null);
+    if (scanner.throwsUOE) {
+      return true;
+    }
+    for (ExecutableElement callee : scanner.calls.values()) {
+      if (mayThrowUOE(callee, visited)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Scans code for a throw of {@link UnsupportedOperationException}, and for calls whose target is
+   * chosen at compile time. It does not scan the body of a local or anonymous class, whose methods
+   * run only if they are called.
+   */
+  private class UoeScanner extends TreeScanner<Void, Void> {
+
+    /**
+     * True if the scanned code throws an {@link UnsupportedOperationException}, or refers to its
+     * constructor, as in {@code orElseThrow(UnsupportedOperationException::new)}.
+     */
+    boolean throwsUOE = false;
+
+    /** The calls whose target is chosen at compile time, mapped to their targets. */
+    final Map<ExpressionTree, ExecutableElement> calls = new LinkedHashMap<>();
+
+    @Override
+    public Void visitClass(ClassTree tree, Void p) {
+      return null;
+    }
+
+    @Override
+    public Void visitThrow(ThrowTree tree, Void p) {
+      throwsUOE |= isUOE(TreeUtils.typeOf(tree.getExpression()), types, elements);
+      return super.visitThrow(tree, p);
+    }
+
+    @Override
+    public Void visitMemberReference(MemberReferenceTree tree, Void p) {
+      throwsUOE |=
+          tree.getMode() == MemberReferenceTree.ReferenceMode.NEW
+              && isUOE(TreeUtils.typeOf(tree.getQualifierExpression()), types, elements);
+      return super.visitMemberReference(tree, p);
+    }
+
+    @Override
+    public Void visitMethodInvocation(MethodInvocationTree tree, Void p) {
+      ExecutableElement target = TreeUtils.elementFromUse(tree);
+      if (isBoundAtCompileTime(tree, target)) {
+        calls.put(tree, target);
+      }
+      return super.visitMethodInvocation(tree, p);
+    }
+
+    @Override
+    public Void visitNewClass(NewClassTree tree, Void p) {
+      if (tree.getClassBody() == null) {
+        calls.put(tree, TreeUtils.elementFromUse(tree));
+      }
+      return super.visitNewClass(tree, p);
+    }
+  }
+
+  /**
+   * Returns true if the target of {@code call} is chosen at compile time: {@code call} is a {@code
+   * this()} or {@code super()} constructor call, a call to a static, private, or final method, or a
+   * {@code super.m()} call.
+   *
+   * @param call a method invocation
+   * @param target the method that {@code call} invokes
+   * @return true if the target of {@code call} is chosen at compile time
+   */
+  private static boolean isBoundAtCompileTime(MethodInvocationTree call, ExecutableElement target) {
+    if (target.getKind() == ElementKind.CONSTRUCTOR
+        || ElementUtils.isStatic(target)
+        || ElementUtils.isFinal(target)
+        || target.getModifiers().contains(Modifier.PRIVATE)) {
+      return true;
+    }
+    // `super.m()`, `Outer.super.m()`, or `Interface.super.m()`.
+    ExpressionTree receiver = TreeUtils.getReceiverTree(call);
+    return (receiver instanceof IdentifierTree id && id.getName().contentEquals("super"))
+        || (receiver instanceof MemberSelectTree ms && ms.getIdentifier().contentEquals("super"));
   }
 
   /**
@@ -392,9 +536,32 @@ public class ModifiabilityBaseVisitor
   }
 
   /**
+   * Returns true if {@code type} is {@link UnsupportedOperationException} or a subclass of it.
+   *
+   * <p>Compare the type rather than the name, so that a class that shadows
+   * java.lang.UnsupportedOperationException does not satisfy the check, but a subclass of
+   * java.lang.UnsupportedOperationException does. The null type is a subtype of every type, but
+   * {@code throw null} throws a {@link NullPointerException}.
+   *
+   * @param type a type
+   * @param types the type utilities
+   * @param elements the element utilities
+   * @return true if {@code type} is {@link UnsupportedOperationException} or a subclass of it
+   */
+  static boolean isUOE(TypeMirror type, Types types, Elements elements) {
+    if (type.getKind() == TypeKind.NULL) {
+      return false;
+    }
+    TypeMirror unsupportedOperationException =
+        TypesUtils.typeFromClass(UnsupportedOperationException.class, types, elements);
+    return TypesUtils.isErasedSubtype(type, unsupportedOperationException, types);
+  }
+
+  /**
    * Returns true if the method body is exactly {@code throw new
    * UnsupportedOperationException(...)}, where the exception is {@link
-   * UnsupportedOperationException} or a subclass of it.
+   * UnsupportedOperationException} or a subclass of it. The {@code new} expression may be
+   * parenthesized.
    *
    * @param method a method declaration
    * @param types the type utilities
@@ -415,17 +582,8 @@ public class ModifiabilityBaseVisitor
     if (!(statement instanceof ThrowTree tt)) {
       return false;
     }
-    ExpressionTree exception = tt.getExpression();
-    if (!(exception instanceof NewClassTree)) {
-      return false;
-    }
-    // Compare the type rather than the name, so that a class that shadows
-    // java.lang.UnsupportedOperationException does not satisfy the check, but a subclass of
-    // java.lang.UnsupportedOperationException does.
-    TypeMirror unsupportedOperationException =
-        TypesUtils.typeFromClass(UnsupportedOperationException.class, types, elements);
-    return TypesUtils.isErasedSubtype(
-        TreeUtils.typeOf(exception), unsupportedOperationException, types);
+    ExpressionTree exception = TreeUtils.withoutParens(tt.getExpression());
+    return exception instanceof NewClassTree && isUOE(TreeUtils.typeOf(exception), types, elements);
   }
 
   /**

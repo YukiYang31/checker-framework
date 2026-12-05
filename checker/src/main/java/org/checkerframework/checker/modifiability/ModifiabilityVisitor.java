@@ -1,17 +1,32 @@
 package org.checkerframework.checker.modifiability;
 
 import com.sun.source.tree.AnnotationTree;
+import com.sun.source.tree.ClassTree;
+import com.sun.source.tree.ExpressionTree;
 import com.sun.source.tree.LambdaExpressionTree;
+import com.sun.source.tree.MemberReferenceTree;
 import com.sun.source.tree.MethodTree;
+import com.sun.source.tree.NewClassTree;
+import com.sun.source.tree.ThrowTree;
+import com.sun.source.util.TreePath;
+import java.util.Collection;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Map;
 import javax.lang.model.element.AnnotationMirror;
 import javax.lang.model.element.ExecutableElement;
+import javax.lang.model.element.TypeElement;
 import javax.lang.model.type.TypeKind;
+import javax.lang.model.type.TypeMirror;
 import org.checkerframework.checker.modifiability.qual.PreservesModifiability;
 import org.checkerframework.checker.modifiability.qual.ThrowsUnsupportedOperation;
 import org.checkerframework.checker.modifiability.qual.UnmodifiableParam;
 import org.checkerframework.framework.source.SourceVisitor;
 import org.checkerframework.javacutil.AnnotationUtils;
+import org.checkerframework.javacutil.TreePathUtil;
 import org.checkerframework.javacutil.TreeUtils;
+import org.checkerframework.javacutil.TypesUtils;
+import org.plumelib.util.CollectionsP;
 
 /**
  * Visitor for the aggregate ModifiabilityChecker.
@@ -36,6 +51,16 @@ public class ModifiabilityVisitor extends SourceVisitor<Void, Void> {
   private boolean inParameterType = false;
 
   /**
+   * The types that the sub-checkers' {@code @RelevantJavaTypes} name: {@code Collection}, {@code
+   * Iterator}, {@code Map}, and {@code Map.Entry}. A class that is a subtype of one of them is a
+   * collection class.
+   */
+  private final List<TypeMirror> collectionTypes;
+
+  /** True when scanning a collection class. */
+  private boolean inCollectionClass = false;
+
+  /**
    * Creates a {@link SourceVisitor} to use for scanning a source tree.
    *
    * @param checker the modifiability checker to invoke on the input source tree
@@ -43,6 +68,88 @@ public class ModifiabilityVisitor extends SourceVisitor<Void, Void> {
   protected ModifiabilityVisitor(ModifiabilityChecker checker) {
     super(checker);
     this.checker = checker;
+    this.collectionTypes =
+        CollectionsP.mapList(
+            c -> TypesUtils.typeFromClass(c, types, elements),
+            List.of(Collection.class, Iterator.class, Map.class, Map.Entry.class));
+  }
+
+  /** Sets {@link #inCollectionClass} while scanning {@code tree}. */
+  @Override
+  public Void visitClass(ClassTree tree, Void p) {
+    boolean outerInCollectionClass = inCollectionClass;
+    // Some anonymous classes have no element; see TreeUtils.elementFromDeclaration(ClassTree).
+    TypeElement classElt = TreeUtils.elementFromDeclaration(tree);
+    inCollectionClass =
+        classElt != null
+            && collectionTypes.stream()
+                .anyMatch(t -> TypesUtils.isErasedSubtype(classElt.asType(), t, types));
+    try {
+      return super.visitClass(tree, p);
+    } finally {
+      inCollectionClass = outerInCollectionClass;
+    }
+  }
+
+  /**
+   * Issues an error if a collection class creates an {@link UnsupportedOperationException} other
+   * than in a method whose entire body is {@code throw new UnsupportedOperationException(...)}.
+   *
+   * <p>{@link ModifiabilityBaseVisitor} recognizes only that form when it checks a method against
+   * the class's constructor annotation, so a collection class must not throw the exception any
+   * other way, such as under a condition.
+   */
+  @Override
+  public Void visitNewClass(NewClassTree tree, Void p) {
+    if (inCollectionClass
+        && ModifiabilityBaseVisitor.isUOE(TreeUtils.typeOf(tree), types, elements)
+        && !isEntireMethodBody(getCurrentPath())) {
+      checker.reportError(tree, "uoe.not.canonical");
+    }
+    return super.visitNewClass(tree, p);
+  }
+
+  /**
+   * Issues an error if a collection class throws an {@link UnsupportedOperationException} that it
+   * does not create in the {@code throw} statement, such as one returned by a method.
+   */
+  @Override
+  public Void visitThrow(ThrowTree tree, Void p) {
+    ExpressionTree exception = TreeUtils.withoutParens(tree.getExpression());
+    if (inCollectionClass
+        && !(exception instanceof NewClassTree)
+        && ModifiabilityBaseVisitor.isUOE(TreeUtils.typeOf(exception), types, elements)) {
+      checker.reportError(tree, "uoe.not.canonical");
+    }
+    return super.visitThrow(tree, p);
+  }
+
+  /**
+   * Issues an error if a collection class refers to a constructor of {@link
+   * UnsupportedOperationException}, as in {@code orElseThrow(UnsupportedOperationException::new)}.
+   */
+  @Override
+  public Void visitMemberReference(MemberReferenceTree tree, Void p) {
+    if (inCollectionClass
+        && tree.getMode() == MemberReferenceTree.ReferenceMode.NEW
+        && ModifiabilityBaseVisitor.isUOE(
+            TreeUtils.typeOf(tree.getQualifierExpression()), types, elements)) {
+      checker.reportError(tree, "uoe.not.canonical");
+    }
+    return super.visitMemberReference(tree, p);
+  }
+
+  /**
+   * Returns true if the {@code new} expression at {@code path} is thrown by a method whose entire
+   * body is {@code throw new UnsupportedOperationException(...)}.
+   *
+   * @param path the path to a {@code new} expression
+   * @return true if the expression is the entire body of a method, except for the {@code throw}
+   */
+  private boolean isEntireMethodBody(TreePath path) {
+    return TreePathUtil.enclosingNonParen(path).enclosing() instanceof ThrowTree
+        && TreePathUtil.enclosingMethodOrLambda(path) instanceof MethodTree method
+        && ModifiabilityBaseVisitor.implIsUOE(method, types, elements);
   }
 
   /**
